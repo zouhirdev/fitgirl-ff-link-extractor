@@ -10,6 +10,7 @@ import time
 import re
 import requests
 import base58
+from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -692,6 +693,7 @@ class FitgirlExtractorApp:
                 last_html = ""
                 last_token = None
                 clicked_widget = False
+                post_attempted = False
                 for tick in range(60):
                     time.sleep(1)
                     page_html = drv.page_source
@@ -702,7 +704,7 @@ class FitgirlExtractorApp:
                         return match_old.group(1)
 
                     match_new = re.search(r'hx-post="([^"]+)"', page_html)
-                    if match_new:
+                    if match_new and not post_attempted:
                         turnstile_token = drv.execute_script(
                             "return window.turnstileToken"
                             " || (document.querySelector('[name=\"cf-turnstile-response\"]') || {}).value"
@@ -730,35 +732,49 @@ class FitgirlExtractorApp:
                         var token = arguments[0];
                         var endpoint = arguments[1];
                         var callback = arguments[arguments.length - 1];
-                        fetch(endpoint, {
+                        var body = token
+                            ? new URLSearchParams({'cf-turnstile-response': token})
+                            : undefined;
+                        fetch(new URL(endpoint, window.location.href), {
                             method: 'POST',
                             headers: {
                                 'HX-Request': 'true',
-                                'Content-Type': 'application/x-www-form-urlencoded'
+                                'HX-Current-URL': window.location.href
                             },
-                            body: 'cf-turnstile-response=' + encodeURIComponent(token)
-                        }).then(response => {
-                            let redirectUrl = response.headers.get('hx-redirect') || response.headers.get('location');
-                            if (redirectUrl) {
-                                callback(redirectUrl);
-                            } else {
-                                response.text().then(t => callback(t));
-                            }
-                        }).catch(e => callback("ERROR"));
+                            credentials: 'same-origin',
+                            body: body
+                        }).then(async response => {
+                            var redirect = response.headers.get('HX-Redirect');
+                            var location = response.headers.get('Location');
+                            callback({
+                                redirect: redirect ? new URL(redirect, window.location.href).href : null,
+                                location: location ? new URL(location, window.location.href).href : null,
+                                finalUrl: response.redirected ? response.url : null,
+                                body: await response.text()
+                            });
+                        }).catch(e => callback({error: String(e)}));
                         """
 
                         drv.set_script_timeout(10)
+                        post_attempted = True
                         try:
                             result = drv.execute_async_script(js_fetch, turnstile_token, post_endpoint)
-                            if result:
-                                if result.startswith("http"):
-                                    return result
-                                else:
-                                    match_url = re.search(r'(https://dl\.fuckingfast\.co/dl/[^\'"]+)', result)
-                                    if match_url:
-                                        return match_url.group(1)
+                            if isinstance(result, dict):
+                                for candidate in (result.get("redirect"), result.get("location")):
+                                    if candidate and candidate.startswith(("http://", "https://")):
+                                        return urljoin(drv.current_url, candidate)
+                                if result.get("finalUrl"):
+                                    return result["finalUrl"]
+
+                                # Some responses include the direct URL in their body.
+                                match_url = re.search(
+                                    r'https?://[^\s\'"<>]+', result.get("body", ""), re.IGNORECASE
+                                )
+                                if match_url:
+                                    return match_url.group(0).rstrip("),.;]")
+                                return None
                         except Exception:
-                            pass
+                            return None
 
                 is_cf_challenge = ("Just a moment" in last_html) or ("challenges.cloudflare.com" in last_html)
                 if is_cf_challenge and not last_token:
